@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>🌸</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;background:#000;overflow:hidden;overscroll-behavior:none}
+body{display:flex;flex-direction:column;font-family:ui-monospace,Menlo,Consolas,monospace}
+#scene{flex:1;min-height:0;position:relative}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+#win{height:28%;margin:0 10px calc(10px + var(--tg-safe-area-inset-bottom,env(safe-area-inset-bottom,0px)));background:#0d1017;border:1px solid #262b36;border-radius:12px;display:flex;flex-direction:column;overflow:hidden}
+#bar{padding:8px 12px;color:#7d8596;font-size:12px;border-bottom:1px solid #1c212b}
+#bar i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:#ff5f57}
+#bar i:nth-child(2){background:#febc2e}
+#bar i:nth-child(3){background:#28c840;margin-right:12px}
+#code{flex:1;min-height:0;overflow:hidden;padding:6px 12px;color:#c8d3f5;font:11px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="scene"><canvas id="c"></canvas></div>
+<div id="win"><div id="bar"><i></i><i></i><i></i>bloom.js</div><pre id="code"></pre></div>
+<script id="app">
+const tg = window.Telegram?.WebApp;
+if (tg) {
+  tg.ready();
+  tg.expand();
+  if (tg.isVersionAtLeast('6.9')) {
+    tg.setHeaderColor('#000000');
+    tg.setBackgroundColor('#000000');
+  }
+  if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes();
+}
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const layer = () => document.createElement('canvas');
+const art = layer(), words = layer(), mix = layer();
+const a2 = art.getContext('2d'), 
+      w2 = words.getContext('2d'), m2 = mix.getContext('2d');
+const TAU = Math.PI * 2;
+
+// кольца лепестков: сколько, длина, ширина, наклон в раскрытом виде
+const RINGS = [[8, 1, 0.4, 0.1], [7, 0.76, 0.34, 0.55], [5, 0.5, 0.28, 1.0]];
+const COLORS = [[208, 70, 126], [196, 186, 206], [172, 54, 82],
+                [144, 108, 194], [208, 126, 156]];
+
+// букет в 3D: расстояние от оси, угол, высота, размер, цвет, задержка
+const flowers = [{r: 0.05, a: 0, y: 0.43, size: 0.31, color: 0, delay: 0}];
+for (let i = 0; i < 5; i++) {
+  flowers.push({r: 0.29, a: i / 5 * TAU, y: [0.29, 0.55, 0.36, 0.60, 0.46][i],
+                size: 0.19, color: [1, 4, 3, 2, 1][i], delay: 0.3 + i * 0.12});
+}
+for (let i = 0; i < 7; i++) {
+  flowers.push({r: 0.44, a: i / 7 * TAU + 0.3, y: i % 2 ? 0.22 : 0.62,
+                size: 0.13, color: (i + 2) % 5, delay: 0.5 + i * 0.1});
+}
+
+let W = 1, H = 1, dpr = 1, parts = null;
+function resize() {
+  parts = null;
+  dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  W = cv.clientWidth || 1;
+  H = cv.clientHeight || 1;
+  for (const c of [cv, words, mix]) {
+    c.width = W * dpr;
+    c.height = H * dpr;
+  }
+  art.width = W;   // меньше пикселей: быстрее и края мягче
+  art.height = H;
+  w2.setTransform(dpr, 0, 0, dpr, 0, 0);
+  w2.font = 'bold 11px monospace';
+  w2.fillStyle = '#fff';
+  const text = 'я тебя люблю*'.repeat(Math.ceil(W / 60) + 3);
+  for (let y = 10, row = 0; y < H + 10; y += 11, row++) {
+    w2.fillText(text.slice(row * 5 % 13), 0, y);
+  }
+}
+new ResizeObserver(resize).observe(cv);
+resize();
+
+let drag = 0, lastX = null;
+cv.addEventListener('pointerdown', e => {
+  lastX = e.clientX;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (lastX === null) return;
+  drag += (e.clientX - lastX) / 150;
+  lastX = e.clientX;
+});
+cv.addEventListener('pointerup', () => lastX = null);
+cv.addEventListener('pointercancel', () => lastX = null);
+
+const rgb = (c, k, alpha, white = 0) =>
+  `rgba(${c.map(v => (v * k + (255 - v * k) * white) | 0)},${alpha})`;
+
+const halo = layer();                 // тень рисуем один раз
+halo.width = halo.height = 128;
+const h2 = halo.getContext('2d'), hg = h2.createRadialGradient(64, 64, 34, 64, 64, 64);
+hg.addColorStop(0, 'rgba(0,0,0,0.4)');
+hg.addColorStop(1, 'rgba(0,0,0,0)');
+h2.fillStyle = hg;
+h2.fillRect(0, 0, 128, 128);
+
+function drawFlower(f, turn, t) {
+  const U = Math.min(W, H * 0.72);
+  const X = Math.cos(f.a + turn) * f.r, Z = Math.sin(f.a + turn) * f.r;
+  const near = 1.6 / (1.6 + Z);
+  const s = f.size * 0.82 * U * near;
+  const cx = W / 2 + X * U * near, cy = f.y * H - Z * U * 0.22;
+  const color = COLORS[f.color];
+
+  const stem = a2.createLinearGradient(cx, cy, W / 2, H);
+  stem.addColorStop(0, 'rgba(62,118,84,0.75)');
+  stem.addColorStop(1, 'rgba(40,90,64,0)');
+  a2.globalAlpha = near * 0.8;
+  a2.strokeStyle = stem;
+  a2.lineCap = a2.lineJoin = 'round';
+  a2.lineWidth = s * 0.1;
+  a2.beginPath();
+  a2.moveTo(cx, cy);
+  a2.quadraticCurveTo(cx, (cy + H) / 2, W / 2 + (cx - W / 2) * 0.3, H);
+  a2.stroke();
+
+  a2.globalAlpha = 1;
+  a2.globalCompositeOperation = 'destination-out';
+  a2.drawImage(halo, cx - s * 1.2, cy - s * 1.2, s * 2.4, s * 2.4);
+  a2.globalCompositeOperation = 'source-over';
+
+  // один градиент на весь цветок: тень в середине, светлые кончики
+  const g = a2.createRadialGradient(cx, cy, 0, cx, cy, s * 1.05);
+  g.addColorStop(0, rgb(color, 0.18, 1));
+  g.addColorStop(0.6, rgb(color, 1, 1));
+  g.addColorStop(1, rgb(color, 1, 1, 0.35));
+
+  const cos = Math.cos(0.9), sin = Math.sin(0.9);
+  const project = (x, y, z) => {
+    const depth = z * cos - y * sin, k = 4 / (4 + depth);
+    return [cx + x * k * s, cy - (y * cos + z * sin) * k * s, depth];
+  };
+  a2.globalAlpha = Math.min(1, near * 0.88);
+  // кольца всегда идут снаружи внутрь: лепестки не «перескакивают»
+  RINGS.forEach(([count, len, width, flat], ring) => {
+    if (ring === 2 && f.size < 0.2) return;
+    const petals = [];
+    for (let i = 0; i < count; i++) {
+      const p = Math.max(0, Math.min(1, (t - f.delay - ring * 0.4 - i * 0.16) / 1.8));
+      const open = p * p * (3 - 2 * p);
+      const lift = 1.45 + (flat - 1.45) * open;
+      const a = i / count * TAU + ring * 0.4 + turn;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const point = (u, v) => {
+        const e = lift + 0.35 * u * open;
+        const w = len * width * (0.45 + 0.55 * open)
+                  * Math.sin(Math.PI * (0.06 + 0.84 * u)) ** 0.7;
+        const r = len * u * Math.cos(e);
+        return project(r * ca - v * w * sa,
+          len * u * Math.sin(e) + v * v * w * 0.35 + ring * 0.04,
+          r * sa + v * w * ca);
+      };
+      const path = new Path2D();
+      for (let j = 0; j <= 6; j++) path.lineTo(...point(j / 6, -1).slice(0, 2));
+      path.lineTo(...point(1.08, 0).slice(0, 2));
+      for (let j = 6; j >= 0; j--) path.lineTo(...point(j / 6, 1).slice(0, 2));
+      path.closePath();
+      petals.push({path, depth: point(0.6, 0)[2]});
+    }
+    petals.sort((p, q) => q.depth - p.depth);
+    for (const {path} of petals) {
+      a2.fillStyle = g;
+      a2.fill(path);
+      // мягкая тень: три бледных слоя вместо резкой линии
+      for (const [w, alpha] of [[0.17, 0.08], [0.1, 0.12], [0.045, 0.18]]) {
+        a2.strokeStyle = `rgba(0,0,0,${alpha})`;
+        a2.lineWidth = s * w;
+        a2.stroke(path);
+      }
+    }
+  });
+  a2.fillStyle = '#b99a62';
+  for (let i = 0; i < 14; i++) {
+    const a = i * 2.4 + turn, r = 0.035 * Math.sqrt(i);
+    const [x, y] = project(Math.cos(a) * r, 0.2, Math.sin(a) * r);
+    a2.beginPath();
+    a2.arc(x, y, s * 0.028, 0, TAU);
+    a2.fill();
+  }
+}
+
+function scene(t) {
+  const turn = t * 0.25 + drag;
+  a2.clearRect(0, 0, W, H);
+  [...flowers]
+    .sort((p, q) => Math.sin(q.a + turn) * q.r - Math.sin(p.a + turn) * p.r)
+    .forEach(f => drawFlower(f, turn, t));
+
+  m2.globalCompositeOperation = 'source-over';
+  m2.clearRect(0, 0, mix.width, mix.height);
+  m2.drawImage(words, 0, 0);
+  m2.globalCompositeOperation = 'source-in';
+  m2.drawImage(art, 0, 0, mix.width, mix.height);
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 0.3;
+  ctx.drawImage(art, 0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 1;
+  ctx.drawImage(mix, 0, 0);
+}
+
+// финал: буквы разлетаются вправо
+const END = 20, LOOP = 24, dust = layer(), d2 = dust.getContext('2d');
+let cw = 1, ch = 1;
+function crumble() {
+  dust.width = mix.width;
+  dust.height = mix.height;
+  d2.drawImage(mix, 0, 0);
+  const px = d2.getImageData(0, 0, dust.width, dust.height).data;
+  cw = w2.measureText('я').width * dpr;
+  ch = 11 * dpr;
+  const filled = (x0, y0) => {
+    for (let y = y0 | 0; y < Math.min(y0 + ch, dust.height); y += 2) {
+      for (let x = x0 | 0; x < Math.min(x0 + cw, dust.width); x += 2) {
+        if (px[(y * dust.width + x) * 4 + 3] > 40) return true;
+      }
+    }
+    return false;
+  };
+  parts = [];
+  for (let y = dpr; y < dust.height; y += ch) {
+    for (let x = 0; x < dust.width; x += cw) {
+      if (filled(x, y)) {
+        parts.push({x, y, delay: (1 - x / dust.width) * 1.2 + Math.random() * 0.4,
+                    speed: (90 + Math.random() * 200) * dpr, phase: Math.random() * TAU});
+      }
+    }
+  }
+}
+
+function draw(time) {
+  const t = time % LOOP;          // круг повторяется каждые 24 секунды
+  if (t < END) {
+    parts = null;
+    scene(t);
+    if (t < 2) {                  // проявление из темноты
+      ctx.fillStyle = `rgba(0,0,0,${1 - t / 2})`;
+      ctx.fillRect(0, 0, cv.width, cv.height);
+    }
+    return;
+  }
+  if (!parts) {
+    scene(END);
+    crumble();
+  }
+  const age = t - END;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 0.3 * Math.max(0, 1 - age);
+  ctx.drawImage(art, 0, 0, cv.width, cv.height);
+  for (const p of parts) {
+    const a = Math.max(0, age - p.delay);
+    if (a >= 2.2) continue;
+    ctx.globalAlpha = 1 - a / 2.2;
+    ctx.drawImage(dust, p.x, p.y, cw, ch,
+      p.x + p.speed * a * a,
+      p.y + (Math.sin(a * 4 + p.phase) * 8 - a * 6) * a * dpr, cw, ch);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ровные 30 кадров в секунду вместо рваных 60
+let start = null, last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 31) return;
+  last = now;
+  start ??= now;
+  draw((now - start) / 1000);
+}
+requestAnimationFrame(frame);
+
+// код внизу: это исходник самого приложения
+const source = document.getElementById('app').textContent.trim();
+const box = document.getElementById('code');
+let pos = 0;
+setInterval(() => {
+  pos = (pos + 6) % (source.length + 1);
+  box.textContent = source.slice(Math.max(0, pos - 900), pos) + '▌';
+  box.scrollTop = box.scrollHeight;
+}, 80);
+</script>
+</body>
+</html>
